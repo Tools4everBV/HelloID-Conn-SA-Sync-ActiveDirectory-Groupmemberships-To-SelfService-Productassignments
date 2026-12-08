@@ -62,15 +62,31 @@ This is intended for scenarios where the groupmemberships are managed by other s
 | $portalBaseUrl    | String value of HelloID Base Url  | (Default Global Variable) |
 | $portalApiKey | String value of HelloID Api Key   | (Default Global Variable) |
 | $portalApiSecret  | String value of HelloID Api Secret    | (Default Global Variable) |
-| $ADGroupsFilter   | String value of filter of which AD groups to include   | Optional, when no filter is provided ($ADGroupsFilter = "*"), all groups will be queried  |
-| $ADGroupsOUs  | Array of string values of which AD OUs to include in search for groups | Optional, when no OUs are provided ($ADGroupsOUs = @()), all ous will be queried  |
-| $ProductSkuPrefix | String value of prefix filter of which HelloID Self service Products to include    | Optional, when no SkuPrefix is provided ($ProductSkuPrefix = $null), all products will be queried |
-| $PowerShellActionName | String value of name of the PowerShell action that grants the AD user to the Ad group | The default value ("Add-ADUserToADGroup") is set to match the value from the [ActiveDirectory Groups to Products Sync](https://github.com/Tools4everBV/HelloID-Conn-SA-Sync-ActiveDirectory-Groups-To-SelfService-Products)   |
+| $dryRun   | Boolean. If $true, shows what would happen without making changes | Default $true. Set to $false to actually grant and revoke productassignments |
+| $verboseLogging   | Boolean. If $true, logs every action | May generate lots of log data |
+| $testRun  | Boolean. If $true, the scope is limited to the products below and every planned change is logged   | Default $false |
+| $testRunProducts  | Array of product SKUs or product names to include in a test run   | When empty, the first $testRunMaxProducts products are used |
+| $testRunMaxProducts   | Maximum number of products in a test run when $testRunProducts is empty   | Minimum 1 |
+| $grantThreshold   | Number of productassignments to grant at which the run is blocked | $null = no limit, 0 = always blocked. With $dryRun = $true a warning is logged instead |
+| $revokeThreshold  | Number of productassignments to revoke at which the run is blocked    | $null = no limit, 0 = always blocked. With $dryRun = $true a warning is logged instead |
+| $adGroupsFilter   | String value of filter of which AD groups to include   | Optional, when no filter is provided ($adGroupsFilter = "*"), all groups will be queried  |
+| $adGroupsOUs  | Array of string values of which AD OUs to include in search for groups | Optional, when no OUs are provided ($adGroupsOUs = @()), all OUs will be queried  |
+| $includeNestedGroupMembers    | Boolean. If $true, members of nested groups are also treated as members | Default $false (direct members only) |
+| $productSkuPrefix | String value of prefix filter of which HelloID Self service Products to include    | The product SKU is [prefix + objectGuid of the AD group]. When no prefix is provided ($productSkuPrefix = $null), all products are queried |
+| $onlyEnabledProducts  | Boolean. If $true, only enabled products are in scope | Default $true. Productassignments of disabled products are neither granted nor revoked |
+| $checkProductActions  | Boolean. If $true, the actions of every product are queried and only products with the action $powerShellActionName are in scope | Default $true. Set to $false to skip the extra API call per product |
+| $powerShellActionName | String value of name of the PowerShell action that grants the AD user to the Ad group | The default value ("Add-ADUserToADGroup") is set to match the value from the [ActiveDirectory Groups to Products Sync](https://github.com/Tools4everBV/HelloID-Conn-SA-Sync-ActiveDirectory-Groups-To-SelfService-Products)   |
 | $helloIDUserCorrelationProperty   | String value of name of the property of HelloID users to match to AD users    | The default value ("username") is set to match the value from the [ActiveDirectory Groups to Products Sync](https://github.com/Tools4everBV/HelloID-Conn-SA-Sync-ActiveDirectory-Groups-To-SelfService-Products), where the AD user UserPrincipalName is set to the HelloID User username. If your users are from a differenSt source, change this accordingly   |
 | $adUserCorrelationProperty    | String value of name of the property of AD users to match to HelloID users    | The default value ("userPrincipalName") is set to match the value from the [ActiveDirectory Groups to Products Sync](https://github.com/Tools4everBV/HelloID-Conn-SA-Sync-ActiveDirectory-Groups-To-SelfService-Products), where the AD user UserPrincipalName is set to the HelloID User username. If your users are from a different source, change this accordingly  |
 
 ## Remarks
-- The Productassignments are granted and revoked. Make sure your configuration is correct to avoid unwanted revokes
+- If multiple HelloID users have the same value for the correlation property, only the first one is used. Make sure the correlation value is unique per HelloID user.
+- Deleted HelloID users are ignored. Their existing productassignments are no longer matched to a group membership and are revoked.
+- Only enabled products are synchronized by default ($onlyEnabledProducts). Productassignments of disabled products are neither granted nor revoked.
+- The Productassignments are granted and revoked. Make sure your configuration is correct to avoid unwanted revokes. Start with $dryRun = $true and $testRun = $true
+- Products without an existing AD group (based on the objectGuid in the product SKU) are skipped, so no productassignments are revoked for them
+- Deleted HelloID users and productassignments that have already been returned are ignored
+- The AD groups, their members and the AD users are queried in bulk and resolved in memory, which keeps the number of AD queries low
 - This groupmembership sync is designed to work in combination with the [ActiveDirectory Groups to Products Sync](https://github.com/Tools4everBV/HelloID-Conn-SA-Sync-ActiveDirectory-Groups-To-SelfService-Products). If your products are from a different source, this sync task might not work and needs changes accordingly.
 
 ## Getting help
