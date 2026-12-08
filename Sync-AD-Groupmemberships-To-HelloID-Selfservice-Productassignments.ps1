@@ -1,109 +1,210 @@
 #####################################################
-# HelloID-Conn-SA-Sync-AD-Groupmemberships-To-HelloID-Productassignments
+# HelloID-Conn-SA-Sync-ActiveDirectory-Groupmemberships-To-SelfService-Productassignments
 #
-# Version: 1.2.0
+# Version: 1.3.0
+#
+# Synchronizes the members of Active Directory groups to HelloID Self service Productassignments.
+# Products are linked to an AD group via the product SKU: [productSkuPrefix + objectGuid of the AD group].
+#
+# Requirements: HelloID agent with the ActiveDirectory module (RSAT) and permission to read the AD groups and users.
 #####################################################
-# Set to false to acutally perform actions - Only run as DryRun when testing/troubleshooting!
-$dryRun = $false
-# Set to true to log each individual action - May cause lots of logging, so use with cause, Only run testing/troubleshooting!
-$verboseLogging = $false
-
-switch ($verboseLogging) {
-    $true { $VerbosePreference = "Continue" }
-    $false { $VerbosePreference = "SilentlyContinue" }
-}
+$VerbosePreference = "SilentlyContinue"
 $informationPreference = "Continue"
 $WarningPreference = "Continue"
 
 # Set TLS to accept TLS, TLS 1.1 and TLS 1.2
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls -bor [Net.SecurityProtocolType]::Tls11 -bor [Net.SecurityProtocolType]::Tls12
 
-# Make sure to create the Global variables defined below in HelloID
-#HelloID Connection Configuration
-# $script:PortalBaseUrl = "" # Set from Global Variable
-# $portalApiKey = "" # Set from Global Variable
-# $portalApiSecret = "" # Set from Global Variable
+######################################################################################
+# Connection Configuration - Set up connection credentials
+######################################################################################
+# HelloID API connection (required)
+$helloIDPortalBaseUrl = $portalBaseUrl # When running from HelloID, set from default Global Variable
+$helloIDPortalApiKey = $portalApiKey # When running from HelloID, set from default Global Variable
+$helloIDPortalApiSecret = $portalApiSecret # When running from HelloID, set from default Global Variable
 
-# Active Directory Connection Configuration
-$ADGroupsFilter = "name -like `"App-*`" -or name -like `"*-App`"" # Optional, when no filter is provided ($ADGroupsFilter = "*"), all groups will be queried
-$ADGroupsOUs = @("OU=Applications,OU=Groups,OU=Resources,DC=enyoi,DC=org") # Optional, when no OUs are provided ($ADGroupsOUs = @()), all ous will be queried
+# Active Directory (required)
+# No credentials are configured: the task runs on a HelloID agent that has the ActiveDirectory module available, using the agent service account.
+######################################################################################
 
-#HelloID Self service Product Configuration
-$ProductSkuPrefix = "APPGRP"
-$PowerShellActionName = "Add-ADUserToADGroup" # Define the name of the PowerShell action
+######################################################################################
+# Script Behavior - Change only when testing/troubleshooting
+######################################################################################
+$dryRun = $true # If $true, shows what would happen without making changes. Set to $false to actually perform actions
+$verboseLogging = $false # If $true, logs every action (generates lots of log data)
 
-#Correlation Configuration
+# Test run settings - Limit the run to a few products (useful for testing). Only these products are queried, granted and revoked.
+$testRun = $false # If $true, the scope is limited with the settings below and every planned change is logged
+$testRunProducts = @() # Optional, product SKUs or product names to test. Example: @("Application Foo"). When empty, the first $testRunMaxProducts products are used
+$testRunMaxProducts = 1 # Maximum number of products in a test run when $testRunProducts is empty (minimum 1)
+######################################################################################
+
+######################################################################################
+# Safety thresholds
+######################################################################################
+# The run is blocked (nothing is changed) when the number of planned changes is at or above the threshold ( $null = no limit, 0 = always blocked )
+# With $dryRun = $true a warning is logged instead of blocking, so the effect can be checked
+$grantThreshold = 1000 # Number of productassignments to grant
+$revokeThreshold = 500 # Number of productassignments to revoke
+######################################################################################
+
+######################################################################################
+# Source Data Selection - Which products and groups to sync
+######################################################################################
+# HelloID Self service Product Configuration
+$productSkuPrefix = "APPGRP" # The product SKU is [prefix + objectGuid of the AD group]. Only products with this prefix are in scope ($null or empty = no prefix)
+$powerShellActionName = "Add-ADUserToADGroup" # Name of the grant action of the products (only used when $checkProductActions = $true)
+
+# $true: only enabled products are in scope (productassignments of disabled products are not synchronized, so they are neither granted nor revoked)
+# $false: enabled and disabled products are in scope
+$onlyEnabledProducts = $true
+
+# $true: the actions of every product are queried (one API call per product) and only products with the action [$powerShellActionName] are in scope
+# $false: every product with the SKU prefix is in scope without querying its actions (faster, there is no check that the grant action exists)
+$checkProductActions = $true
+
+# Active Directory Configuration
+$adGroupsFilter = "name -like `"App-*`" -or name -like `"*-App`"" # Optional, when no filter is provided ($adGroupsFilter = "*"), all groups will be queried
+$adGroupsOUs = @("OU=Applications,OU=Groups,OU=Resources,DC=enyoi,DC=org") # Optional, when no OUs are provided ($adGroupsOUs = @()), all OUs will be queried
+$includeNestedGroupMembers = $false # $true: members of nested groups are also treated as members of the group. $false: only direct members
+
+# Correlation Configuration
 # The name of the property of HelloID users to match to AD users - value has to match the value of the property specified in $adUserCorrelationProperty
 $helloIDUserCorrelationProperty = "username"
 # The name of the property of AD users to match to HelloID users - value has to match the value of the property specified in $helloIDUserCorrelationProperty
 $adUserCorrelationProperty = "userPrincipalName"
+######################################################################################
+
+switch ($verboseLogging) {
+    $true { $VerbosePreference = "Continue" }
+    $false { $VerbosePreference = "SilentlyContinue" }
+}
 
 #region functions
-function Resolve-HTTPError {
+function Write-StatusMessage {
+    <#
+    .SYNOPSIS
+    Writes a status message to the appropriate logging system.
+
+    .DESCRIPTION
+    When running locally: Uses native PowerShell cmdlets (Write-Information, Write-Warning, Write-Error)
+    When running in HelloID: Uses HelloID's native Hid-Write-Status function
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        $Message,
+
+        [Parameter(Mandatory = $true)]
+        [String]
+        $Event
+    )
+
+    if ($null -eq $portalBaseUrl) {
+        # Running locally - use native PowerShell cmdlets
+        switch ($Event) {
+            "Information" { Write-Information ($Message) -InformationAction Continue }
+            "Warning" { Write-Warning ($Message) -WarningAction Continue }
+            "Success" { Write-Information ($Message) -InformationAction Continue }
+            "Error" { Write-Error ($Message) -ErrorAction Continue }
+            "Critical" { Write-Error ($Message) -ErrorAction Continue }
+            "Failed" { Write-Error ($Message) -ErrorAction Continue }
+        }
+    }
+    else {
+        # Running in HelloID - use native HelloID function
+        Hid-Write-Status -Message $Message -Event $Event
+    }
+}
+
+function Write-SummaryMessage {
+    <#
+    .SYNOPSIS
+    Writes a summary message to the appropriate logging system.
+
+    .DESCRIPTION
+    When running locally: Uses native PowerShell cmdlets (Write-Information, Write-Warning, Write-Error)
+    When running in HelloID: Uses HelloID's native Hid-Write-Summary function
+    #>
+    [cmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        $Message,
+
+        [Parameter(Mandatory = $true)]
+        [String]
+        $Event
+    )
+
+    if ($null -eq $portalBaseUrl) {
+        # Running locally - use native PowerShell cmdlets
+        switch ($Event) {
+            "Information" { Write-Information ($Message) -InformationAction Continue }
+            "Warning" { Write-Warning ($Message) -WarningAction Continue }
+            "Success" { Write-Information ($Message) -InformationAction Continue }
+            "Error" { Write-Error ($Message) -ErrorAction Continue }
+            "Critical" { Write-Error ($Message) -ErrorAction Continue }
+            "Failed" { Write-Error ($Message) -ErrorAction Continue }
+        }
+    }
+    else {
+        # Running in HelloID - use native HelloID function
+        Hid-Write-Summary -Message $Message -Event $Event
+    }
+}
+
+function Resolve-HelloIDError {
     [CmdletBinding()]
     param (
-        [Parameter(Mandatory,
-            ValueFromPipeline
-        )]
-        [object]$ErrorObject
+        [Parameter(Mandatory)]
+        [object]
+        $ErrorObject
     )
     process {
         $httpErrorObj = [PSCustomObject]@{
-            FullyQualifiedErrorId = $ErrorObject.FullyQualifiedErrorId
-            MyCommand             = $ErrorObject.InvocationInfo.MyCommand
-            RequestUri            = $ErrorObject.TargetObject.RequestUri
-            ScriptStackTrace      = $ErrorObject.ScriptStackTrace
-            ErrorMessage          = ""
+            ScriptLineNumber = $ErrorObject.InvocationInfo.ScriptLineNumber
+            Line             = $ErrorObject.InvocationInfo.Line
+            ErrorDetails     = $ErrorObject.Exception.Message
+            FriendlyMessage  = $ErrorObject.Exception.Message
         }
-
-        if ($ErrorObject.Exception.GetType().FullName -eq "Microsoft.PowerShell.Commands.HttpResponseException") {
-            # $httpErrorObj.ErrorMessage = $ErrorObject.ErrorDetails.Message # Does not show the correct error message for the Raet IAM API calls
-            $httpErrorObj.ErrorMessage = $ErrorObject.Exception.Message
-
+        if (-not [string]::IsNullOrEmpty($ErrorObject.ErrorDetails.Message)) {
+            $httpErrorObj.ErrorDetails = $ErrorObject.ErrorDetails.Message
         }
         elseif ($ErrorObject.Exception.GetType().FullName -eq "System.Net.WebException") {
-            $httpErrorObj.ErrorMessage = [System.IO.StreamReader]::new($ErrorObject.Exception.Response.GetResponseStream()).ReadToEnd()
+            if ($null -ne $ErrorObject.Exception.Response) {
+                $streamReaderResponse = [System.IO.StreamReader]::new($ErrorObject.Exception.Response.GetResponseStream()).ReadToEnd()
+                if (-not [string]::IsNullOrEmpty($streamReaderResponse)) {
+                    $httpErrorObj.ErrorDetails = $streamReaderResponse
+                }
+            }
         }
-
+        try {
+            $errorDetailsObject = ($httpErrorObj.ErrorDetails | ConvertFrom-Json)
+            # error message can be either in [resultMsg] or [message] or [textResult] or [error]
+            if ([bool]($errorDetailsObject.PSobject.Properties.name -eq "resultMsg")) {
+                $httpErrorObj.FriendlyMessage = $errorDetailsObject.resultMsg
+            }
+            elseif ([bool]($errorDetailsObject.PSobject.Properties.name -eq "message")) {
+                $httpErrorObj.FriendlyMessage = $errorDetailsObject.message
+            }
+            elseif ([bool]($errorDetailsObject.PSobject.Properties.name -eq "textResult")) {
+                $httpErrorObj.FriendlyMessage = $errorDetailsObject.textResult
+            }
+            elseif ([bool]($errorDetailsObject.PSobject.Properties.name -eq "error")) {
+                $httpErrorObj.FriendlyMessage = $errorDetailsObject.error
+            }
+            else {
+                $httpErrorObj.FriendlyMessage = $httpErrorObj.ErrorDetails # Temporarily assignment
+            }
+        }
+        catch {
+            $httpErrorObj.FriendlyMessage = $httpErrorObj.ErrorDetails
+        }
         Write-Output $httpErrorObj
     }
 }
 
-function Get-ErrorMessage {
-    [CmdletBinding()]
-    param (
-        [Parameter(Mandatory,
-            ValueFromPipeline
-        )]
-        [object]$ErrorObject
-    )
-    process {
-        $errorMessage = [PSCustomObject]@{
-            VerboseErrorMessage = $null
-            AuditErrorMessage   = $null
-        }
-
-        if ( $($ErrorObject.Exception.GetType().FullName -eq "Microsoft.PowerShell.Commands.HttpResponseException") -or $($ErrorObject.Exception.GetType().FullName -eq "System.Net.WebException")) {
-            $httpErrorObject = Resolve-HTTPError -Error $ErrorObject
-
-            $errorMessage.VerboseErrorMessage = $httpErrorObject.ErrorMessage
-
-            $errorMessage.AuditErrorMessage = $httpErrorObject.ErrorMessage
-        }
-
-        # If error message empty, fall back on $ex.Exception.Message
-        if ([String]::IsNullOrEmpty($errorMessage.VerboseErrorMessage)) {
-            $errorMessage.VerboseErrorMessage = $ErrorObject.Exception.Message
-        }
-        if ([String]::IsNullOrEmpty($errorMessage.AuditErrorMessage)) {
-            $errorMessage.AuditErrorMessage = $ErrorObject.Exception.Message
-        }
-
-        Write-Output $errorMessage
-    }
-}
-
-function Invoke-HIDRestmethod {
+function Invoke-HelloIDRestMethod {
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)]
@@ -119,623 +220,712 @@ function Invoke-HIDRestmethod {
         [object]
         $Body,
 
-        [Parameter(Mandatory = $false)]
-        $PageSize,
-
         [string]
-        $ContentType = "application/json"
+        $ContentType = "application/json",
+
+        [Parameter(Mandatory)]
+        [System.Collections.IDictionary]
+        $Headers,
+
+        [Parameter()]
+        [Boolean]
+        $UsePaging = $false,
+
+        [Parameter()]
+        [Int]
+        $Skip = 0,
+
+        [Parameter()]
+        [Int]
+        $Take = 1000
     )
 
-    try {
-        Write-Verbose "Switching to TLS 1.2"
-        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
-
-        Write-Verbose "Setting authorization headers"
-        $apiKeySecret = "$($portalApiKey):$($portalApiSecret)"
-        $base64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($apiKeySecret))
-        $headers = [System.Collections.Generic.Dictionary[[String], [String]]]::new()
-        $headers.Add("Authorization", "Basic $base64")
-        $headers.Add("Content-Type", $ContentType)
-        $headers.Add("Accept", $ContentType)
-
-        $splatWebRequest = @{
-            Uri             = "$($script:PortalBaseUrl)/api/v1/$($Uri)"
-            Headers         = $headers
-            Method          = $Method
-            UseBasicParsing = $true
-            ErrorAction     = "Stop"
-        }
-        
-        if (-not[String]::IsNullOrEmpty($PageSize)) {
-            $data = [System.Collections.ArrayList]@()
-
-            $skip = 0
-            $take = $PageSize
-            Do {
-                $splatWebRequest["Uri"] = "$($script:PortalBaseUrl)/api/v1/$($Uri)?skip=$($skip)&take=$($take)"
-
-                Write-Verbose "Invoking [$Method] request to [$Uri]"
-                $response = $null
-                $response = Invoke-RestMethod @splatWebRequest -Verbose:$false
-                if (($response.PsObject.Properties.Match("pageData") | Measure-Object).Count -gt 0) {
-                    $dataset = $response.pageData
-                }
-                else {
-                    $dataset = $response
-                }
-
-                if ($dataset -is [array]) {
-                    [void]$data.AddRange($dataset)
-                }
-                else {
-                    [void]$data.Add($dataset)
-                }
-            
-                $skip += $take
-            }until(($dataset | Measure-Object).Count -ne $take)
-
-            return $data
-        }
-        else {
-            if ($Body) {
-                Write-Verbose "Adding body to request"
-                $splatWebRequest["Body"] = ([System.Text.Encoding]::UTF8.GetBytes($body))
+    process {
+        try {
+            $splatParams = @{
+                Uri             = $Uri
+                Headers         = $Headers
+                Method          = $Method
+                ContentType     = $ContentType
+                UseBasicParsing = $true
+                Verbose         = $false
+                ErrorAction     = "Stop"
             }
 
-            Write-Verbose "Invoking [$Method] request to [$Uri]"
-            $response = $null
-            $response = Invoke-RestMethod @splatWebRequest -Verbose:$false
+            if ($Body) {
+                $splatParams["Body"] = ([System.Text.Encoding]::UTF8.GetBytes($Body))
+            }
 
-            return $response
+            if ($UsePaging -eq $true) {
+                $result = [System.Collections.ArrayList]@()
+                $startUri = $splatParams.Uri
+                do {
+                    # Determine separator based on whether URI already contains query parameters
+                    $separator = if ($startUri -match '\?') { '&' } else { '?' }
+                    $splatParams["Uri"] = $startUri + "$($separator)take=$($take)&skip=$($skip)"
+                    $response = (Invoke-RestMethod @splatParams)
+                    if ([bool]($response.PSobject.Properties.name -eq "data")) {
+                        $response = $response.data
+                    }
+                    if ([bool]($response.PSobject.Properties.name -eq "pageData")) {
+                        $response = $response.pageData
+                    }
+                    if ($response -is [array]) {
+                        [void]$result.AddRange($response)
+                    }
+                    else {
+                        [void]$result.Add($response)
+                    }
+
+                    $skip += $take
+                } while (($response | Measure-Object).Count -eq $take)
+            }
+            else {
+                $result = Invoke-RestMethod @splatParams
+            }
+
+            Write-Output $result
         }
-
-    }
-    catch {
-        throw $_
+        catch {
+            throw $_
+        }
     }
 }
+
+function Resolve-ErrorMessage {
+    <#
+    .SYNOPSIS
+    Translates an error into a warning message (technical details) and an error message (for the summary).
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [object]
+        $ErrorObject,
+
+        [Parameter(Mandatory)]
+        [string]
+        $ActionMessage
+    )
+    process {
+        if ($($ErrorObject.Exception.GetType().FullName -eq "Microsoft.PowerShell.Commands.HttpResponseException") -or
+            $($ErrorObject.Exception.GetType().FullName -eq "System.Net.WebException")) {
+            $errorObj = Resolve-HelloIDError -ErrorObject $ErrorObject
+            $warningMessage = "Error at Line '$($errorObj.ScriptLineNumber)': $($errorObj.Line). Error: $($errorObj.ErrorDetails)"
+            $errorMessage = "Error $($ActionMessage). Error: $($errorObj.FriendlyMessage)"
+        }
+        else {
+            $warningMessage = "Error at Line '$($ErrorObject.InvocationInfo.ScriptLineNumber)': $($ErrorObject.InvocationInfo.Line). Error: $($ErrorObject.Exception.Message)"
+            $errorMessage = "Error $($ActionMessage). Error: $($ErrorObject.Exception.Message)"
+        }
+
+        Write-Output ([PSCustomObject]@{
+                WarningMessage = $warningMessage
+                ErrorMessage   = $errorMessage
+            })
+    }
+}
+
+
+function Get-ADGroupMemberCorrelationValue {
+    <#
+    .SYNOPSIS
+    Returns the (unique) correlation values of the users that are member of an AD group, optionally including the members of nested groups.
+
+    .DESCRIPTION
+    Works with in-memory data: the members of the group and the users are retrieved beforehand.
+    Only members that are not a known user (for example nested groups) are queried, and cached in GroupMembersCache.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$GroupDistinguishedName,
+
+        [Parameter(Mandatory = $true)]
+        [hashtable]$GroupMembersCache,
+
+        [Parameter(Mandatory = $true)]
+        [hashtable]$UserCorrelationValuesByDistinguishedName,
+
+        [Parameter(Mandatory = $false)]
+        [bool]$IncludeNestedGroups = $false
+    )
+
+    process {
+        $correlationValues = @{} # Hashtable keys are case-insensitive
+        $visitedGroups = @{}
+        $groupsToProcess = [System.Collections.Generic.Stack[string]]::New()
+        $groupsToProcess.Push($GroupDistinguishedName)
+
+        while ($groupsToProcess.Count -gt 0) {
+            $currentGroup = $groupsToProcess.Pop()
+            if ($visitedGroups.ContainsKey($currentGroup)) {
+                continue
+            }
+            $visitedGroups[$currentGroup] = $true
+
+            foreach ($memberDistinguishedName in $GroupMembersCache[$currentGroup]) {
+                if ($UserCorrelationValuesByDistinguishedName.ContainsKey($memberDistinguishedName)) {
+                    $correlationValues[$UserCorrelationValuesByDistinguishedName[$memberDistinguishedName]] = $true
+                    continue
+                }
+
+                if (-not $IncludeNestedGroups) {
+                    continue
+                }
+
+                # Not a known user: check if it is a group (cached after the first lookup, $null = not a group)
+                if (-not $GroupMembersCache.ContainsKey($memberDistinguishedName)) {
+                    try {
+                        $adMember = Get-ADObject -Identity $memberDistinguishedName -Properties member -Verbose:$false -ErrorAction Stop
+                        if ($adMember.ObjectClass -eq "group") {
+                            $GroupMembersCache[$memberDistinguishedName] = @($adMember.member | Where-Object { $_ })
+                        }
+                        else {
+                            $GroupMembersCache[$memberDistinguishedName] = $null
+                        }
+                    }
+                    catch {
+                        # For example a member of another domain: not resolved
+                        Write-Verbose "Could not resolve member [$memberDistinguishedName] of group [$currentGroup]. Error: $($PSItem.Exception.Message)"
+                        $GroupMembersCache[$memberDistinguishedName] = $null
+                    }
+                }
+
+                if ($null -ne $GroupMembersCache[$memberDistinguishedName]) {
+                    $groupsToProcess.Push($memberDistinguishedName)
+                }
+            }
+        }
+
+        Write-Output @($correlationValues.Keys)
+    }
+}
+
 #endregion functions
 
 #region script
-Hid-Write-Status -Event Information -Message "Starting synchronization of Active Directory groupmemberships to HelloID Self service Productassignments"
-Hid-Write-Status -Event Information -Message "------[HelloID]------"
-#region Get HelloID Products
 try {
-    Write-Verbose "Querying Self service products from HelloID"
+    #region Initialize and validate
+    $actionMessage = "validating configuration"
 
-    $splatParams = @{
-        Method = "GET"
-        Uri    = "selfservice/products"
-    }
-    $helloIDSelfServiceProducts = Invoke-HIDRestMethod @splatParams
+    Write-StatusMessage -Event Information -Message "Starting synchronization of Active Directory groupmemberships to HelloID Self service Productassignments"
 
-    # Filter for products with specified Sku Prefix
-    if (-not[String]::IsNullOrEmpty($ProductSkuPrefix)) {
-        $helloIDSelfServiceProductsInScope = $null
-        $helloIDSelfServiceProductsInScope = $helloIDSelfServiceProducts | Where-Object { $_.code -like "$ProductSkuPrefix*" }
-    }
-    else {
-        $helloIDSelfServiceProductsInScope = $null
-        $helloIDSelfServiceProductsInScope = $helloIDSelfServiceProducts
+    if ($dryRun -eq $true) {
+        Write-StatusMessage -Event Warning -Message "DryRun is enabled: no changes will be made"
     }
 
-    Hid-Write-Status -Event Success -Message "Successfully queried Self service products from HelloID (after filtering for products with specified sku prefix only). Result count: $(($helloIDSelfServiceProductsInScope | Measure-Object).Count)"
-}
-catch {
-    $ex = $PSItem
-    $errorMessage = Get-ErrorMessage -ErrorObject $ex
-
-    Hid-Write-Status -Event Error -Message "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($($errorMessage.VerboseErrorMessage))"
-
-    throw "Error querying Self service products from HelloID. Error Message: $($errorMessage.AuditErrorMessage)"
-}
-#endregion Get HelloID Products
-
-#region Get HelloID Users
-try {
-    Write-Verbose "Querying Users from HelloID"
-
-    $splatWebRequest = @{
-        Method   = "GET"
-        Uri      = "users"
-        PageSize = 1000
+    if ([string]::IsNullOrEmpty($helloIDPortalBaseUrl) -or [string]::IsNullOrEmpty($helloIDPortalApiKey) -or [string]::IsNullOrEmpty($helloIDPortalApiSecret)) {
+        throw "The HelloID API connection is not configured. Make sure the HelloID portal base url, API key and API secret are set"
     }
-    $helloIDUsers = Invoke-HIDRestMethod @splatWebRequest
 
-    # $helloIDUsersGroupedOnUserName = $helloIDUsers | Group-Object -Property "userName" -AsHashTable -AsString
-    # $helloIDUsersGroupedOnUserGUID = $helloIDUsers | Group-Object -Property "userGUID" -AsHashTable -AsString
-    $helloIDUsersGrouped = $helloIDUsers | Group-Object -Property $helloIDUserCorrelationProperty -AsHashTable -AsString
+    if ([string]::IsNullOrEmpty($powerShellActionName)) {
+        throw "powerShellActionName must be configured"
+    }
 
-    Hid-Write-Status -Event Success -Message "Successfully queried Users from HelloID. Result count: $(($helloIDUsers | Measure-Object).Count)"
-}
-catch {
-    $ex = $PSItem
-    $errorMessage = Get-ErrorMessage -ErrorObject $ex
+    if ([string]::IsNullOrEmpty($helloIDUserCorrelationProperty) -or [string]::IsNullOrEmpty($adUserCorrelationProperty)) {
+        throw "helloIDUserCorrelationProperty and adUserCorrelationProperty must be configured"
+    }
 
-    Hid-Write-Status -Event Error -Message "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($($errorMessage.VerboseErrorMessage))"
+    if ($testRun -eq $true) {
+        Write-StatusMessage -Event Warning -Message "Test run is enabled: the scope is limited to the configured products"
 
-    throw "Error querying Users from HelloID. Error Message: $($errorMessage.AuditErrorMessage)"
-}
-#endregion Get HelloID Users
+        if (($testRunProducts | Measure-Object).Count -eq 0 -and ($testRunMaxProducts -isnot [int] -or $testRunMaxProducts -lt 1)) {
+            throw "testRunMaxProducts must be a number of 1 or higher when testRunProducts is empty"
+        }
+    }
 
-#region Get actions of Product
-try {
-    [System.Collections.ArrayList]$helloIDSelfServiceProductsInScopeWithActions = @()
-    Write-Verbose "Querying HelloID Self service Products with Actions"
+    $helloIDPortalBaseUrl = "$helloIDPortalBaseUrl".TrimEnd("/")
+
+    # Create authorization headers with HelloID API key
+    $actionMessage = "creating authorization headers with HelloID API key"
+
+    $pair = "$($helloIDPortalApiKey):$($helloIDPortalApiSecret)"
+    $base64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($pair))
+    $helloIDHeaders = @{ "authorization" = "Basic $base64" }
+
+    Write-Verbose "Created authorization headers with HelloID API key"
+    #endregion Initialize and validate
+
+    #region Get HelloID data
+    Write-StatusMessage -Event Information -Message "------[HelloID]------"
+
+    # Get HelloID Self service products
+    $actionMessage = "querying Self service products from HelloID"
+
+    $getHelloIDProductsSplatParams = @{
+        Uri     = "$($helloIDPortalBaseUrl)/api/v1/selfservice/products"
+        Method  = "GET"
+        Headers = $helloIDHeaders
+    }
+    $helloIDSelfServiceProducts = Invoke-HelloIDRestMethod @getHelloIDProductsSplatParams
+
+    Write-StatusMessage -Event Success -Message "Successfully queried Self service products from HelloID. Result count: $(($helloIDSelfServiceProducts | Measure-Object).Count)"
+
+    # Filter for products with specified SKU prefix
+    $actionMessage = "filtering products with specified SKU prefix [$productSkuPrefix]"
+
+    $helloIDSelfServiceProductsInScope = @($helloIDSelfServiceProducts | Where-Object { $_.code -like "$productSkuPrefix*" -and ($onlyEnabledProducts -ne $true -or $_.isEnabled -eq $true) })
+
+    if ($testRun -eq $true -and ($testRunProducts | Measure-Object).Count -ge 1) {
+        $helloIDSelfServiceProductsInScope = @($helloIDSelfServiceProductsInScope | Where-Object { $_.code -in $testRunProducts -or $_.name -in $testRunProducts })
+    }
+
+    Write-StatusMessage -Event Success -Message "Successfully filtered Self service products with SKU prefix [$productSkuPrefix] (only enabled products: $onlyEnabledProducts). Result count: $(($helloIDSelfServiceProductsInScope | Measure-Object).Count)"
+
+    # Get HelloID users
+    $actionMessage = "querying users from HelloID"
+
+    $getHelloIDUsersSplatParams = @{
+        Uri       = "$($helloIDPortalBaseUrl)/api/v1/users"
+        Method    = "GET"
+        Headers   = $helloIDHeaders
+        UsePaging = $true
+    }
+    $helloIDUsers = Invoke-HelloIDRestMethod @getHelloIDUsersSplatParams
+
+    $helloIDUsers = @($helloIDUsers | Where-Object { $_.isDeleted -ne $true })
+
+    # Create indexed hashtable for fast user lookups (hashtable keys are case-insensitive, the first user wins when a value is not unique)
+    $helloIDUsersGrouped = @{}
+    foreach ($helloIDUser in $helloIDUsers) {
+        $helloIDUserCorrelationValue = "$($helloIDUser.$helloIDUserCorrelationProperty)"
+        if ([string]::IsNullOrEmpty($helloIDUserCorrelationValue)) {
+            continue
+        }
+
+        if ($helloIDUsersGrouped.ContainsKey($helloIDUserCorrelationValue)) {
+            Write-Verbose "Multiple HelloID users found with $helloIDUserCorrelationProperty [$helloIDUserCorrelationValue]. Only the first one is used"
+        }
+        else {
+            $helloIDUsersGrouped[$helloIDUserCorrelationValue] = $helloIDUser
+        }
+    }
+
+    Write-StatusMessage -Event Success -Message "Successfully queried users from HelloID (after filtering out deleted users). Result count: $(($helloIDUsers | Measure-Object).Count)"
+
+    # Get actions of the products, only products with the specified grant action are in scope
+    $actionMessage = "querying actions of the Self service products from HelloID"
+
+    $productsInScope = [System.Collections.Generic.List[object]]::New()
     foreach ($helloIDSelfServiceProductInScope in $helloIDSelfServiceProductsInScope) {
-        #region Get objects with membership to AD group
-        try {
-            $helloIDSelfServiceProductInScopeWithActionsObject = [PSCustomObject]@{
-                productId   = $helloIDSelfServiceProductInScope.selfServiceProductGUID
-                name        = $helloIDSelfServiceProductInScope.name
-                description = $helloIDSelfServiceProductInScope.description
-                code        = $helloIDSelfServiceProductInScope.code
-                actions     = [System.Collections.ArrayList]@()
+        $productHasAction = $true
+        if ($checkProductActions -eq $true) {
+            $actionMessage = "querying actions of Self service product [$($helloIDSelfServiceProductInScope.name)] with GUID [$($helloIDSelfServiceProductInScope.selfServiceProductGUID)] from HelloID"
+
+            $getHelloIDProductSplatParams = @{
+                Uri     = "$($helloIDPortalBaseUrl)/api/v1/products/$($helloIDSelfServiceProductInScope.selfServiceProductGUID)"
+                Method  = "GET"
+                Headers = $helloIDHeaders
             }
+            $helloIDSelfServiceProduct = Invoke-HelloIDRestMethod @getHelloIDProductSplatParams
 
-            Write-Verbose "Querying actions of Product [$($helloIDSelfServiceProductInScope.selfServiceProductGUID)]"
-
-            $splatParams = @{
-                Method = "GET"
-                Uri    = "products/$($helloIDSelfServiceProductInScope.selfServiceProductGUID)"
-            }
-            $helloIDSelfServiceProduct = Invoke-HIDRestMethod @splatParams
-
-            # Add actions of all "grant" states
-            $helloIDSelfServiceProductActions = $helloIDSelfServiceProduct.onRequest + $helloIDSelfServiceProduct.onApprove
-            foreach ($helloIDSelfServiceProductAction in $helloIDSelfServiceProductActions) {
-                $helloIDSelfServiceProductActionObject = [PSCustomObject]@{
-                    actionGUID = $helloIDSelfServiceProductAction.actionGUID
-                    name       = $helloIDSelfServiceProductAction.name
-                    objectGUID = $helloIDSelfServiceProductAction.objectGUID
-                }
-
-                [void]$helloIDSelfServiceProductInScopeWithActionsObject.actions.Add($helloIDSelfServiceProductActionObject)
-            }
-
-            [void]$helloIDSelfServiceProductsInScopeWithActions.Add($helloIDSelfServiceProductInScopeWithActionsObject)
-
-            if ($verboseLogging -eq $true) {
-                Write-Verbose "Successfully queried actions of Product [$($helloIDSelfServiceProductInScope.selfServiceProductGUID)]. Result count: $(($helloIDSelfServiceProduct.actions | Measure-Object).Count)"
-            }
+            # Check the actions of all "grant" states
+            $helloIDSelfServiceProductActions = @($helloIDSelfServiceProduct.onRequest) + @($helloIDSelfServiceProduct.onApprove)
+            $productHasAction = $powerShellActionName -in $helloIDSelfServiceProductActions.name
         }
-        catch {
-            $ex = $PSItem
-            $errorMessage = Get-ErrorMessage -ErrorObject $ex
-        
-            Hid-Write-Status -Event Error -Message "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($($errorMessage.VerboseErrorMessage))"
-        
-            throw "Error querying actions of Product [$($helloIDSelfServiceProductInScope.productId)]. Error Message: $($errorMessage.AuditErrorMessage)"
+
+        if ($productHasAction -eq $true) {
+            [void]$productsInScope.Add([PSCustomObject]@{
+                    productId = "$($helloIDSelfServiceProductInScope.selfServiceProductGUID)"
+                    name      = $helloIDSelfServiceProductInScope.name
+                    code      = $helloIDSelfServiceProductInScope.code
+                })
         }
-        #endregion Get objects with with membership to AD group
-    }
-
-    # Filter for products with specified actions
-    $helloIDSelfServiceProductsInScopeWithActionsInScope = $helloIDSelfServiceProductsInScopeWithActions | Where-Object { $PowerShellActionName -in $_.actions.name }
-
-    Hid-Write-Status -Event Success -Message "Successfully queried HelloID Self service Products with Actions (after filtering for products with specified action only). Result count: $(($helloIDSelfServiceProductsInScopeWithActionsInScope.actions | Measure-Object).Count)"
-}
-catch {
-    $ex = $PSItem
-    $errorMessage = Get-ErrorMessage -ErrorObject $ex
-
-    Hid-Write-Status -Event Error -Message "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($($errorMessage.VerboseErrorMessage))"
-
-    throw "Error querying HelloID Self service Products with Actions. Error Message: $($errorMessage.AuditErrorMessage)"
-}
-#endregion Get actions of Product
-
-#region Get HelloID Productassignments
-try {
-    Write-Verbose "Querying  Self service Productassignments from HelloID"
-
-    $splatParams = @{
-        Method   = "GET"
-        Uri      = "product-assignment"
-        PageSize = 1000
-    }
-    $helloIDSelfServiceProductassignments = Invoke-HIDRestMethod @splatParams
-
-    # Filter for for productassignments of specified products
-    $helloIDSelfServiceProductassignmentsInScope = $null
-    $helloIDSelfServiceProductassignmentsInScope = $helloIDSelfServiceProductassignments | Where-Object { $_.productGuid -in $helloIDSelfServiceProductsInScopeWithActionsInScope.productId }
-
-    $helloIDSelfServiceProductassignmentsInScopeGrouped = $helloIDSelfServiceProductassignmentsInScope | Group-Object -Property productGuid -AsHashTable -AsString
-    Hid-Write-Status -Event Success -Message "Successfully queried Self service Productassignments from HelloID (after filtering for productassignments of specified products only). Result count: $(($helloIDSelfServiceProductassignmentsInScope | Measure-Object).Count)"
-}
-catch {
-    $ex = $PSItem
-    $errorMessage = Get-ErrorMessage -ErrorObject $ex
-
-    Hid-Write-Status -Event Error -Message "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($($errorMessage.VerboseErrorMessage))"
-
-    throw "Error querying Self service Productassignments from HelloID. Error Message: $($errorMessage.AuditErrorMessage)"
-}
-#endregion Get HelloID Productassignments
-
-Hid-Write-Status -Event Information -Message "------[Active Directory]-----------"  
-try {
-    $moduleName = "ActiveDirectory"
-    $importModule = Import-Module -Name $moduleName -ErrorAction Stop
-}
-catch {
-    $ex = $PSItem
-    $errorMessage = Get-ErrorMessage -ErrorObject $ex
-
-    Hid-Write-Status -Event Error -Message "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($($errorMessage.VerboseErrorMessage))"
-
-    throw "Error importing module [$moduleName]. Error Message: $($errorMessage.AuditErrorMessage)"
-}
-
-#region Get AD Groups
-try {  
-    $properties = @(
-        "objectGuid"
-        , "distinguishedName"
-    )
-
-    $adQuerySplatParams = @{
-        Filter     = $ADGroupsFilter
-        Properties = $properties
-    }
-
-    if ([String]::IsNullOrEmpty($ADGroupsOUs)) {
-        if ($verboseLogging -eq $true) {
-            Write-Verbose "Querying AD groups that match filter [$($adQuerySplatParams.Filter)]"
+        else {
+            Write-Verbose "Self service product [$($helloIDSelfServiceProductInScope.name)] has no action with name [$powerShellActionName] and is out of scope"
         }
-        $adGroups = Get-ADGroup @adQuerySplatParams | Select-Object $properties
- 
-        if ($verboseLogging -eq $true) {
-            Write-Verbose "Successfully queried AD groups that match filter [$($adQuerySplatParams.Filter)]. Result count: $(($adGroups | Measure-Object).Count)"
-        }
-    }
-    else {
-        $adGroups = [System.Collections.ArrayList]@()
-        foreach ($ADGroupsOU in $ADGroupsOUs) {
-            if ($verboseLogging -eq $true) {
-                Write-Verbose "Querying AD groups that match filter [$($adQuerySplatParams.Filter)] in OU [$($ADGroupsOU)]"
-            }
-            $adGroupsInOU = Get-ADGroup @adQuerySplatParams -SearchBase $ADGroupsOU | Select-Object $properties
-            if ($adGroupsInOU -is [array]) {
-                [void]$adGroups.AddRange($adGroupsInOU)
-            }
-            else {
-                [void]$adGroups.Add($adGroupsInOU)
-            }
-            
-            if ($verboseLogging -eq $true) {
-                Write-Verbose "Successfully queried AD groups that match filter [$($adQuerySplatParams.Filter)] in OU [$($ADGroupsOU)]. Result count: $(($adGroupsInOU | Measure-Object).Count)"
-            }
+
+        if ($testRun -eq $true -and ($testRunProducts | Measure-Object).Count -eq 0 -and $productsInScope.Count -ge $testRunMaxProducts) {
+            break
         }
     }
 
-    Hid-Write-Status -Event Success -Message "Successfully queried AD groups. Result count: $(($adGroups | Measure-Object).Count)"
-}
-catch {
-    $ex = $PSItem
-    $errorMessage = Get-ErrorMessage -ErrorObject $ex
-
-    Hid-Write-Status -Event Error -Message "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($($errorMessage.VerboseErrorMessage))"
-
-    throw "Error querying AD groups that match filter [$($adQuerySplatParams.Filter)]. Error Message: $($errorMessage.AuditErrorMessage)"
-}
-#region Get AD Groups
-
-#region Get members of AD Groups
-try {
-    [System.Collections.ArrayList]$adGroupsWithMembers = @()
-    Write-Verbose "Querying AD Groups with members"
-    foreach ($adGroup in $adGroups) {       
-        try {            
-            $adGroupWithMembersObject = [PSCustomObject]@{
-                Name       = $adGroup.Name
-                ObjectGUID = $adGroup.objectGUID
-                Users      = [System.Collections.ArrayList]@()
-            }
-
-            Write-Verbose "Querying Members of Group [$($adGroup.Name)]"
-
-            $properties = @(
-                $adUserCorrelationProperty
-                , "name"
-                , "distinguishedName"
-                , "objectClass"
-            )
-
-            $adGroupMembers = $null
-            $adGroupMembers = Get-ADObject -LDAPFilter "(memberOf=$($adGroup.distinguishedName))" -Properties $properties
-
-            # Filter for user objects
-            $adGroupMembers = $adGroupMembers | Where-Object { $_.objectClass -eq "user" }
-
-            foreach ($adGroupMember in $adGroupMembers) {
-                $userMemberOfObject = [PSCustomObject]@{
-                    Name                       = $adGroupMember.Name
-                    ObjectGUID                 = $adGroupMember.objectGUID
-                    $adUserCorrelationProperty = $adGroupMember.$adUserCorrelationProperty
-                }
-
-                [void]$adGroupWithMembersObject.Users.Add($userMemberOfObject)
-            }
-
-            [void]$adGroupsWithMembers.Add($adGroupWithMembersObject)
-
-            if ($verboseLogging -eq $true) {
-                Write-Verbose "Successfully queried Members of Group [$($adGroup.Name)]. Result count: $(($adGroupMembers | Measure-Object).Count)"
-            }
-        }
-        catch {
-            $ex = $PSItem
-            $errorMessage = Get-ErrorMessage -ErrorObject $ex
-        
-            Hid-Write-Status -Event Error -Message "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($($errorMessage.VerboseErrorMessage))"
-        
-            throw "Error querying Members of Group [$($adGroup.Name)] Error Message: $($errorMessage.AuditErrorMessage)"
-        }
+    if ($testRun -eq $true) {
+        Write-StatusMessage -Event Warning -Message "Test run: limited to [$($productsInScope.Count)] product(s): $(($productsInScope.name) -join ', ')"
     }
-    $adGroupsWithMembersGrouped = $adGroupsWithMembers | Group-Object -Property ObjectGUID -AsHashTable -AsString
 
-    Hid-Write-Status -Event Success -Message "Successfully queried AD Groups with members. Result count: $(($adGroupsWithMembers.Users | Measure-Object).Count)"
-}
-catch {
-    $ex = $PSItem
-    $errorMessage = Get-ErrorMessage -ErrorObject $ex
+    Write-StatusMessage -Event Success -Message "Successfully queried actions of Self service products from HelloID (products with action [$powerShellActionName], action check enabled: $checkProductActions). Result count: $($productsInScope.Count)"
 
-    Hid-Write-Status -Event Error -Message "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($($errorMessage.VerboseErrorMessage))"
+    if ($productsInScope.Count -eq 0) {
+        Write-SummaryMessage -Event "Warning" -Message "No Self service products in scope have been found. No productassignments have been changed"
+        exit
+    }
 
-    throw "Error querying AD Groups with members. Error Message: $($errorMessage.AuditErrorMessage)"
-}
-#endregion Get members of AD Groups
+    # Get HelloID productassignments
+    $actionMessage = "querying productassignments from HelloID"
 
-Hid-Write-Status -Event Information -Message "------[Calculations of combined data]------"
-# Calculate new and obsolete product assignments
-try {
-    $newProductAssignmentObjects = [System.Collections.ArrayList]@()
-    $obsoleteProductAssignmentObjects = [System.Collections.ArrayList]@()
-    $existingProductAssignmentObjects = [System.Collections.ArrayList]@()
-    foreach ($product in $helloIDSelfServiceProductsInScopeWithActionsInScope) {
-        # if ($verboseLogging -eq $true) {
-        #     Write-Verbose "Calculating new and obsolete product assignments for Product [$($product.name)]"
-        # }
+    $getHelloIDProductassignmentsSplatParams = @{
+        Uri       = "$($helloIDPortalBaseUrl)/api/v1/product-assignment"
+        Method    = "GET"
+        Headers   = $helloIDHeaders
+        UsePaging = $true
+    }
+    $helloIDSelfServiceProductassignments = Invoke-HelloIDRestMethod @getHelloIDProductassignmentsSplatParams
 
-        # Get Group from Product Action
-        $adGroupGuid = [Guid]::New(($product.code.replace("$ProductSkuPrefix", "")))
-        $adGroup = $null
-        $adGroup = $adGroupsWithMembersGrouped["$($adGroupGuid)"]
-        if (($adGroup | Measure-Object).Count -eq 0) {
-            Hid-Write-Status -Event Error -Message "No AD group found with objectGuid [$($adGroupGuid)] for Product [$($product.name)]"
-            continue
-        }
-        elseif (($adGroup | Measure-Object).Count -gt 1) {
-            Hid-Write-Status -Event Error -Message "Multiple AD groups found with objectGuid [$($adGroupGuid)] for Product [$($product.name)]. Please correct this so the objectGuid of the AD group is unique"
+    # Filter for productassignments of the products in scope and create indexed hashtable for fast lookups per product
+    $actionMessage = "filtering productassignments of the products in scope"
+
+    $productIdsInScope = @{}
+    foreach ($productInScope in $productsInScope) {
+        $productIdsInScope[$productInScope.productId] = $true
+    }
+
+    $helloIDSelfServiceProductassignmentsInScopeGrouped = @{}
+    $helloIDSelfServiceProductassignmentsInScopeCount = 0
+    foreach ($helloIDSelfServiceProductassignment in $helloIDSelfServiceProductassignments) {
+        if (-not [string]::IsNullOrEmpty($helloIDSelfServiceProductassignment.returnDate)) {
             continue
         }
 
-        # Get AD user objects for additional data to match to HelloID user
-        $adUsersInScope = $adGroup.Users
-        
-        # Get HelloID user objects to assign to the product
-        $productUsersInScope = [System.Collections.ArrayList]@()
-        foreach ($adUser in $adUsersInScope) {
-            $helloIDUser = $null
-            $helloIDUser = $helloIDUsersGrouped["$($adUser.$adUserCorrelationProperty)"]
+        $productAssignmentProductId = "$($helloIDSelfServiceProductassignment.productGuid)"
+        if (-not $productIdsInScope.ContainsKey($productAssignmentProductId)) {
+            continue
+        }
 
-            if (($helloIDUser | Measure-Object).Count -eq 0) {
-                if ($verboseLogging -eq $true) {
-                    Write-Verbose "No HelloID user found with $helloIDUserCorrelationProperty [$($adUser.$adUserCorrelationProperty)] for AD user [$($adUser.distinguishedName)] for Product [$($product.name)]"
-                    continue
-                }
+        if (-not $helloIDSelfServiceProductassignmentsInScopeGrouped.ContainsKey($productAssignmentProductId)) {
+            $helloIDSelfServiceProductassignmentsInScopeGrouped[$productAssignmentProductId] = [System.Collections.Generic.List[object]]::New()
+        }
+        [void]$helloIDSelfServiceProductassignmentsInScopeGrouped[$productAssignmentProductId].Add($helloIDSelfServiceProductassignment)
+        $helloIDSelfServiceProductassignmentsInScopeCount++
+    }
+
+    Write-StatusMessage -Event Success -Message "Successfully queried productassignments from HelloID (after filtering for active productassignments of the products in scope). Result count: $helloIDSelfServiceProductassignmentsInScopeCount"
+    #endregion Get HelloID data
+
+
+    #region Get Active Directory data
+    Write-StatusMessage -Event Information -Message "------[Active Directory]-----------"
+
+    $actionMessage = "importing module [ActiveDirectory]"
+    $null = Import-Module -Name "ActiveDirectory" -ErrorAction Stop
+
+    # Get AD groups (with their members, so no query per group is needed)
+    # Docs: https://learn.microsoft.com/en-us/powershell/module/activedirectory/get-adgroup
+    $actionMessage = "querying AD groups that match filter [$adGroupsFilter]"
+
+    $adGroupsGroupedOnObjectGuid = @{} # Hashtable keys are case-insensitive
+    $adGroupSearchBases = @($adGroupsOUs | Where-Object { -not [string]::IsNullOrEmpty($_) })
+    if ($adGroupSearchBases.Count -eq 0) {
+        $adGroupSearchBases = @($null)
+    }
+
+    foreach ($adGroupSearchBase in $adGroupSearchBases) {
+        $getADGroupsSplatParams = @{
+            Filter      = $adGroupsFilter
+            Properties  = @("objectGuid", "distinguishedName", "member")
+            Verbose     = $false
+            ErrorAction = "Stop"
+        }
+        if (-not [string]::IsNullOrEmpty($adGroupSearchBase)) {
+            $getADGroupsSplatParams["SearchBase"] = $adGroupSearchBase
+        }
+
+        foreach ($adGroup in (Get-ADGroup @getADGroupsSplatParams)) {
+            $adGroupsGroupedOnObjectGuid["$($adGroup.ObjectGUID)"] = $adGroup
+        }
+    }
+
+    Write-StatusMessage -Event Success -Message "Successfully queried AD groups. Result count: $($adGroupsGroupedOnObjectGuid.Keys.Count)"
+
+    # Resolve the AD group of each product (via the objectGuid in the product SKU)
+    # NOTE: This is done before querying the members, so only the members of the groups that are needed are queried
+    $actionMessage = "resolving AD groups of the products"
+
+    $productAdGroups = @{}
+    $productsSkipped = [System.Collections.Generic.List[object]]::New()
+    foreach ($productInScope in $productsInScope) {
+        $adGroupGuid = [Guid]::Empty
+        if (-not [Guid]::TryParse($productInScope.code.Substring($productSkuPrefix.Length), [ref]$adGroupGuid)) {
+            Write-StatusMessage -Event Error -Message "Skipped Product [$($productInScope.name)]: No valid AD group objectGuid found in SKU [$($productInScope.code)]"
+            [void]$productsSkipped.Add($productInScope)
+            continue
+        }
+
+        if (-not $adGroupsGroupedOnObjectGuid.ContainsKey("$($adGroupGuid)")) {
+            Write-StatusMessage -Event Error -Message "Skipped Product [$($productInScope.name)]: No AD group found with objectGuid [$($adGroupGuid)]. No productassignments are changed for this product"
+            [void]$productsSkipped.Add($productInScope)
+            continue
+        }
+
+        $productAdGroups[$productInScope.productId] = $adGroupsGroupedOnObjectGuid["$($adGroupGuid)"]
+    }
+
+    # Get AD users (one query) indexed on DistinguishedName, so the members of the groups can be resolved in memory
+    # NOTE: Only users with a value for the correlation property are queried
+    $actionMessage = "querying AD users with a value for [$adUserCorrelationProperty]"
+
+    $getADUsersSplatParams = @{
+        LDAPFilter  = "($adUserCorrelationProperty=*)"
+        Properties  = $adUserCorrelationProperty
+        Verbose     = $false
+        ErrorAction = "Stop"
+    }
+
+    $adUserCorrelationValuesGroupedOnDistinguishedName = @{} # Hashtable keys are case-insensitive
+    foreach ($adUser in (Get-ADUser @getADUsersSplatParams)) {
+        $adUserCorrelationValuesGroupedOnDistinguishedName[$adUser.DistinguishedName] = "$($adUser.$adUserCorrelationProperty)"
+    }
+
+    Write-StatusMessage -Event Success -Message "Successfully queried AD users. Result count: $($adUserCorrelationValuesGroupedOnDistinguishedName.Keys.Count)"
+
+    # Resolve the members of the groups that are needed, each group only once
+    $actionMessage = "resolving members of the AD groups"
+
+    $adGroupMembersCache = @{} # DistinguishedName of a group -> DistinguishedNames of its members (nested groups are added when needed)
+    foreach ($adGroupOfCache in $adGroupsGroupedOnObjectGuid.Values) {
+        $adGroupMembersCache[$adGroupOfCache.DistinguishedName] = @($adGroupOfCache.member | Where-Object { $_ })
+    }
+
+    $adGroupMembersGroupedOnObjectGuid = @{}
+    foreach ($adGroup in ($productAdGroups.Values | Select-Object -Unique)) {
+        $actionMessage = "resolving members of AD group [$($adGroup.Name)]"
+
+        $getADGroupMemberSplatParams = @{
+            GroupDistinguishedName                   = $adGroup.DistinguishedName
+            GroupMembersCache                        = $adGroupMembersCache
+            UserCorrelationValuesByDistinguishedName = $adUserCorrelationValuesGroupedOnDistinguishedName
+            IncludeNestedGroups                      = $includeNestedGroupMembers
+        }
+        $adGroupMembersGroupedOnObjectGuid["$($adGroup.ObjectGUID)"] = @(Get-ADGroupMemberCorrelationValue @getADGroupMemberSplatParams)
+
+        Write-Verbose "Successfully resolved members of AD group [$($adGroup.Name)]. Result count: $(($adGroupMembersGroupedOnObjectGuid["$($adGroup.ObjectGUID)"] | Measure-Object).Count)"
+    }
+
+    Write-StatusMessage -Event Success -Message "Successfully resolved members of [$($adGroupMembersGroupedOnObjectGuid.Keys.Count)] AD groups"
+    #endregion Get Active Directory data
+
+    #region Calculate productassignments
+    Write-StatusMessage -Event Information -Message "------[Calculations of combined data]------"
+
+    $newProductAssignmentObjects = [System.Collections.Generic.List[object]]::New()
+    $obsoleteProductAssignmentObjects = [System.Collections.Generic.List[object]]::New()
+    $existingProductAssignmentCount = 0
+    $adUsersWithoutHelloIDUserCount = 0
+    $productsCalculatedCount = 0
+    foreach ($productInScope in $productsInScope) {
+        $actionMessage = "calculating productassignments of Product [$($productInScope.name)]"
+
+        # Products without resolved groups are skipped (reason is logged above), so no productassignments are revoked by mistake
+        if (-not $productAdGroups.ContainsKey($productInScope.productId)) {
+            continue
+        }
+
+        # Get HelloID users that are member of the group of the product
+        $productUsersInScope = @{}
+        foreach ($adUserCorrelationValue in $adGroupMembersGroupedOnObjectGuid["$($productAdGroups[$productInScope.productId].ObjectGUID)"]) {
+            $helloIDUser = $helloIDUsersGrouped[$adUserCorrelationValue]
+            if ($null -eq $helloIDUser) {
+                $adUsersWithoutHelloIDUserCount++
+                Write-Verbose "No HelloID user found with $helloIDUserCorrelationProperty [$adUserCorrelationValue] for Product [$($productInScope.name)]"
+                continue
+            }
+
+            $productUsersInScope["$($helloIDUser.userGuid)"] = $helloIDUser
+        }
+        # Get current productassignments
+        $currentProductassignments = @{}
+        foreach ($currentProductassignment in $helloIDSelfServiceProductassignmentsInScopeGrouped[$productInScope.productId]) {
+            $currentProductassignments["$($currentProductassignment.userGuid)"] = $currentProductassignment
+        }
+
+        # Define productassignments to grant
+        foreach ($userGuid in $productUsersInScope.Keys) {
+            if (-not $currentProductassignments.ContainsKey($userGuid)) {
+                [void]$newProductAssignmentObjects.Add([PSCustomObject]@{
+                        productGuid            = "$($productInScope.productId)"
+                        productName            = "$($productInScope.name)"
+                        userGuid               = "$($userGuid)"
+                        userName               = "$($productUsersInScope[$userGuid].userName)"
+                        source                 = "SyncADGroupMemberShipsToProductAssignments"
+                        executeApprovalActions = $false
+                    })
             }
             else {
-                [void]$productUsersInScope.Add($helloIDUser)
+                $existingProductAssignmentCount++
             }
         }
 
-        # Get current product assignments
-        $currentProductassignments = $null
-        if (($helloIDSelfServiceProductassignmentsInScope | Measure-Object).Count -ge 1) {
-            $currentProductassignments = $helloIDSelfServiceProductassignmentsInScopeGrouped["$($product.productId)"]
-        }
-
-        # Define assignments to grant
-        $newProductassignments = $productUsersInScope | Where-Object { $_.userGuid -notin $currentProductassignments.userGuid }
-        foreach ($newProductAssignment in $newProductassignments) {
-            $newProductAssignmentObject = [PSCustomObject]@{
-                productGuid            = "$($product.productId)"
-                productName            = "$($product.name)"
-                userGuid               = "$($newProductAssignment.userGuid)"
-                userName               = "$($newProductAssignment.userName)"
-                source                 = "SyncADGroupMemberShipsToProductAssignments"
-                executeApprovalActions = $false
+        # Define productassignments to revoke
+        foreach ($userGuid in $currentProductassignments.Keys) {
+            if (-not $productUsersInScope.ContainsKey($userGuid)) {
+                [void]$obsoleteProductAssignmentObjects.Add([PSCustomObject]@{
+                        productGuid            = "$($productInScope.productId)"
+                        productName            = "$($productInScope.name)"
+                        userGuid               = "$($userGuid)"
+                        userName               = "$($currentProductassignments[$userGuid].userName)"
+                        source                 = "SyncADGroupMemberShipsToProductAssignments"
+                        executeApprovalActions = $false
+                    })
             }
-
-            [void]$newProductAssignmentObjects.Add($newProductAssignmentObject)
         }
 
-        # Define assignments to revoke
-        $obsoleteProductassignments = $currentProductassignments | Where-Object { $_.userGuid -notin $productUsersInScope.userGuid }
-        foreach ($obsoleteProductassignment in $obsoleteProductassignments) { 
-            $obsoleteProductAssignmentObject = [PSCustomObject]@{
-                productGuid            = "$($product.productId)"
-                productName            = "$($product.name)"
-                userGuid               = "$($obsoleteProductassignment.userGuid)"
-                userName               = "$($obsoleteProductassignment.userName)"
-                source                 = "SyncADGroupMemberShipsToProductAssignments"
-                executeApprovalActions = $false
-            }
-    
-            [void]$obsoleteProductAssignmentObjects.Add($obsoleteProductAssignmentObject)
-        }
-
-        # Define assignments already existing
-        $existingProductassignments = $currentProductassignments | Where-Object { $_.userGuid -in $productUsersInScope.userGuid }
-        foreach ($existingProductassignment in $existingProductassignments) { 
-            $existingProductAssignmentObject = [PSCustomObject]@{
-                productGuid            = "$($product.productId)"
-                productName            = "$($product.name)"
-                userGuid               = "$($existingProductassignment.userGuid)"
-                userName               = "$($existingProductassignment.userName)"
-                source                 = "SyncADGroupMemberShipsToProductAssignments"
-                executeApprovalActions = $false
-            }
-    
-            [void]$existingProductAssignmentObjects.Add($existingProductAssignmentObject)
-        }
-
-        # Define total assignments (existing + new assignments)
-        $totalProductAssignments = ($(($existingProductAssignmentObjects | Measure-Object).Count) + $(($newProductAssignmentObjects | Measure-Object).Count))
+        $productsCalculatedCount++
     }
-}
-catch {
-    $ex = $PSItem
-    $errorMessage = Get-ErrorMessage -ErrorObject $ex
 
-    Hid-Write-Status -Event Error -Message "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($($errorMessage.VerboseErrorMessage))"
+    Write-StatusMessage -Event Success -Message "Successfully calculated productassignments of [$productsCalculatedCount] Self service products"
+    #endregion Calculate productassignments
 
-    throw "Error calculating new and obsolete product assignments. Error Message: $($errorMessage.AuditErrorMessage)"
-}
+    #region Log plan and check safety thresholds
+    Write-StatusMessage -Event Information -Message "------[Summary]------"
 
-Hid-Write-Status -Event Information -Message "------[Summary]------"
+    Write-StatusMessage -Event Information -Message "Total HelloID Self service Product(s) in scope [$($productsInScope.Count)], skipped [$($productsSkipped.Count)]"
+    Write-StatusMessage -Event Information -Message "Total HelloID Self service Productassignment(s) already exist (and won't be changed) [$existingProductAssignmentCount]"
+    Write-StatusMessage -Event Information -Message "Total HelloID Self service Productassignment(s) to grant [$($newProductAssignmentObjects.Count)]"
+    Write-StatusMessage -Event Information -Message "Total HelloID Self service Productassignment(s) to revoke [$($obsoleteProductAssignmentObjects.Count)]"
 
-Hid-Write-Status -Event Information -Message "Total HelloID Self service Product(s) in scope [$(($helloIDSelfServiceProductsInScope | Measure-Object).Count)]"
+    if ($adUsersWithoutHelloIDUserCount -ge 1) {
+        Write-StatusMessage -Event Information -Message "Total AD group member(s) without a HelloID user [$adUsersWithoutHelloIDUserCount] (enable verbose logging for details)"
+    }
 
-Hid-Write-Status -Event Information -Message "Total HelloID Self service Productassignment(s) already exist (and won't be changed) [$(($existingProductAssignmentObjects | Measure-Object).Count)]"
+    $actionMessage = "checking safety thresholds"
 
-Hid-Write-Status -Event Information -Message "Total HelloID Self service Productassignment(s) to grant [$(($newProductAssignmentObjects | Measure-Object).Count)]"
+    foreach ($threshold in @(
+            @{ Name = "grant"; Count = $newProductAssignmentObjects.Count; Limit = $grantThreshold }
+            @{ Name = "revoke"; Count = $obsoleteProductAssignmentObjects.Count; Limit = $revokeThreshold }
+        )) {
+        if ($null -ne $threshold.Limit -and $threshold.Count -ge $threshold.Limit) {
+            $thresholdMessage = "Number of productassignments to $($threshold.Name) [$($threshold.Count)] is at or above the threshold [$($threshold.Limit)]"
+            if ($dryRun -eq $true) {
+                Write-StatusMessage -Event Warning -Message "DryRun: The run would be blocked. $thresholdMessage"
+            }
+            else {
+                Write-StatusMessage -Event Error -Message "$thresholdMessage. No changes have been made"
+                Write-SummaryMessage -Event "Failed" -Message "Blocked: $thresholdMessage. No changes have been made"
+                exit
+            }
+        }
+    }
+    #endregion Log plan and check safety thresholds
 
-Hid-Write-Status -Event Information -Message "Total HelloID Self service Productassignment(s) to revoke [$(($obsoleteProductAssignmentObjects | Measure-Object).Count)]"
+    #region Process productassignments
+    Write-StatusMessage -Event Information -Message "------[Processing]------------------"
 
-Hid-Write-Status -Event Information -Message "------[Processing]------------------"
-try {
-    # Grant assignments
-    $productAssigmentGrantsSuccess = 0
-    $productAssigmentGrantsError = 0
+    # Grant productassignments
+    $productAssignmentGrantsSuccess = 0
+    $productAssignmentGrantsError = 0
     foreach ($newProductAssignmentObject in $newProductAssignmentObjects) {
+        $actionMessage = "granting productassignment for HelloID user [$($newProductAssignmentObject.userName)] to HelloID Self service Product [$($newProductAssignmentObject.productName)]"
+
         try {
-            # if ($verboseLogging -eq $true) {
-            #     Write-Verbose "Granting productassignment for HelloID user [$($newProductAssignmentObject.username) ($($newProductAssignmentObject.userGuid))] to HelloID Self service Product [$($newProductAssignmentObject.productName) ($($newProductAssignmentObject.productGuid))]""
-            # }
-        
-            $body = @{
-                userGuid               = "$($newProductAssignmentObject.userGuid)"
-                source                 = "$($newProductAssignmentObject.source)"
+            $grantBody = @{
+                userGuid               = $newProductAssignmentObject.userGuid
+                source                 = $newProductAssignmentObject.source
                 executeApprovalActions = $newProductAssignmentObject.executeApprovalActions
                 comment                = "Synchronized assignment from AD Groupmembership"
             } | ConvertTo-Json
 
-            $splatParams = @{
-                Method      = "POST"
-                Uri         = "product-assignment/$($newProductAssignmentObject.productGuid)"
-                Body        = $body # ([System.Text.Encoding]::UTF8.GetBytes($body))
-                ErrorAction = "Stop"
+            $grantProductassignmentSplatParams = @{
+                Uri     = "$($helloIDPortalBaseUrl)/api/v1/product-assignment/$($newProductAssignmentObject.productGuid)"
+                Method  = "POST"
+                Headers = $helloIDHeaders
+                Body    = $grantBody
             }
+
             if ($dryRun -eq $false) {
-                $grantProductassignmentToUser = Invoke-HIDRestMethod @splatParams
-                if ($verboseLogging -eq $true) {
-                    Write-Verbose "Successfully granted productassignment for HelloID user [$($newProductAssignmentObject.username) ($($newProductAssignmentObject.userGuid))] to HelloID Self service Product [$($newProductAssignmentObject.productName) ($($newProductAssignmentObject.productGuid))]"
+                if ($testRun -eq $true) {
+                    Write-StatusMessage -Event Information -Message "Test run: $actionMessage"
                 }
-                $productAssigmentGrantsSuccess++
+
+                $null = Invoke-HelloIDRestMethod @grantProductassignmentSplatParams
+                $productAssignmentGrantsSuccess++
+
+                Write-Verbose "Successfully granted productassignment for HelloID user [$($newProductAssignmentObject.userName)] to HelloID Self service Product [$($newProductAssignmentObject.productName)]"
             }
             else {
-                if ($verboseLogging -eq $true) {
-                    Write-Verbose "DryRun: Would grant productassignment for HelloID user [$($newProductAssignmentObject.username) ($($newProductAssignmentObject.userGuid))] to HelloID Self service Product [$($newProductAssignmentObject.productName) ($($newProductAssignmentObject.productGuid))]"
-                }   
+                if ($testRun -eq $true) {
+                    Write-StatusMessage -Event Information -Message "Test run: DryRun: Would grant productassignment for HelloID user [$($newProductAssignmentObject.userName)] to HelloID Self service Product [$($newProductAssignmentObject.productName)]"
+                }
+
+                Write-Verbose "DryRun: Would grant productassignment for HelloID user [$($newProductAssignmentObject.userName)] to HelloID Self service Product [$($newProductAssignmentObject.productName)]"
             }
         }
         catch {
-            $ex = $PSItem
-            $errorMessage = Get-ErrorMessage -ErrorObject $ex
-        
-            Write-Verbose "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($($errorMessage.VerboseErrorMessage))"
-        
-            $productAssigmentGrantsError++
-            if ($verboseLogging -eq $true) {
-                Write-Verbose "Error granting productassignment for HelloID user [$($newProductAssignmentObject.username) ($($newProductAssignmentObject.userGuid))] to HelloID Self service Product [$($newProductAssignmentObject.productName) ($($newProductAssignmentObject.productGuid))]. Error Message: $($errorMessage.AuditErrorMessage)"
-            }
+            $productAssignmentGrantsError++
+            $errorMessages = Resolve-ErrorMessage -ErrorObject $PSItem -ActionMessage $actionMessage
+            Write-Verbose $errorMessages.WarningMessage
+            Write-StatusMessage -Event Error -Message $errorMessages.ErrorMessage
         }
-    }
-    if ($dryRun -eq $false) {
-        if ($productAssigmentGrantsSuccess -ge 1 -or $productAssigmentGrantsError -ge 1) {
-            Hid-Write-Status -Event Information -Message "Granted productassignments to HelloID Self service Products. Success: $($productAssigmentGrantsSuccess). Error: $($productAssigmentGrantsError)"
-            Hid-Write-Summary -Event Information -Message "Granted productassignments to HelloID Self service Products. Success: $($productAssigmentGrantsSuccess). Error: $($productAssigmentGrantsError)"
-        }
-    }
-    else {
-        Hid-Write-Status -Event Warning -Message "DryRun: Would grant [$(($newProductAssignmentObjects | Measure-Object).Count)] productassignments for [$(($newProductAssignmentObjects | Sort-Object -Property productGuid -Unique | Measure-Object).Count)] HelloID Self service Products"
-        Hid-Write-Summary -Event Warning "DryRun: Would grant [$(($newProductAssignmentObjects | Measure-Object).Count)] productassignments for [$(($newProductAssignmentObjects | Sort-Object -Property productGuid -Unique | Measure-Object).Count)] HelloID Self service Products"
     }
 
-    # Revoke assignments
-    $productAssigmentRevokesSuccess = 0
-    $productAssigmentRevokesError = 0
-    foreach ($obsoleteProductAssignmentObject in $obsoleteProductAssignmentObjects) { 
+    # Revoke productassignments
+    $productAssignmentRevokesSuccess = 0
+    $productAssignmentRevokesError = 0
+    foreach ($obsoleteProductAssignmentObject in $obsoleteProductAssignmentObjects) {
+        $actionMessage = "revoking productassignment for HelloID user [$($obsoleteProductAssignmentObject.userName)] from HelloID Self service Product [$($obsoleteProductAssignmentObject.productName)]"
+
         try {
-            # if ($verboseLogging -eq $true) {
-            #     Write-Verbose "Revoking productassignment for HelloID user [$($obsoleteProductAssignmentObject.username) ($($obsoleteProductAssignmentObject.userGuid))] to HelloID Self service Product [$($obsoleteProductAssignmentObject.productName) ($($obsoleteProductAssignmentObject.productGuid))]""
-            # }
-            
-            $body = @{
-                productGuid            = "$($obsoleteProductAssignmentObject.productGuid)"
-                userGuid               = "$($obsoleteProductAssignmentObject.userGuid)"
-                executeApprovalActions = $($obsoleteProductAssignmentObject.executeApprovalActions)
+            $revokeBody = @{
+                productGuid            = $obsoleteProductAssignmentObject.productGuid
+                userGuid               = $obsoleteProductAssignmentObject.userGuid
+                executeApprovalActions = $obsoleteProductAssignmentObject.executeApprovalActions
             } | ConvertTo-Json
 
-            $splatParams = @{
-                Method      = "POST"
-                Uri         = "product-assignment/unassign/by-product"
-                Body        = $body # ([System.Text.Encoding]::UTF8.GetBytes($body))
-                ErrorAction = "Stop"
+            $revokeProductassignmentSplatParams = @{
+                Uri     = "$($helloIDPortalBaseUrl)/api/v1/product-assignment/unassign/by-product"
+                Method  = "POST"
+                Headers = $helloIDHeaders
+                Body    = $revokeBody
             }
+
             if ($dryRun -eq $false) {
-                $revokeProductassignmentToUser = Invoke-HIDRestMethod @splatParams
-                if ($verboseLogging -eq $true) {
-                    Write-Verbose "Successfully revoked productassignment for HelloID user [$($obsoleteProductAssignmentObject.username) ($($obsoleteProductAssignmentObject.userGuid))] to HelloID Self service Product [$($obsoleteProductAssignmentObject.productName) ($($obsoleteProductAssignmentObject.productGuid))]"
+                if ($testRun -eq $true) {
+                    Write-StatusMessage -Event Information -Message "Test run: $actionMessage"
                 }
-                $productAssigmentRevokesSuccess++
+
+                $null = Invoke-HelloIDRestMethod @revokeProductassignmentSplatParams
+                $productAssignmentRevokesSuccess++
+
+                Write-Verbose "Successfully revoked productassignment for HelloID user [$($obsoleteProductAssignmentObject.userName)] from HelloID Self service Product [$($obsoleteProductAssignmentObject.productName)]"
             }
             else {
-                if ($verboseLogging -eq $true) {
-                    Write-Verbose "DryRun: Would revoke productassignment for HelloID user [$($obsoleteProductAssignmentObject.username) ($($obsoleteProductAssignmentObject.userGuid))] to HelloID Self service Product [$($obsoleteProductAssignmentObject.productName) ($($obsoleteProductAssignmentObject.productGuid))]"
-                }   
+                if ($testRun -eq $true) {
+                    Write-StatusMessage -Event Information -Message "Test run: DryRun: Would revoke productassignment for HelloID user [$($obsoleteProductAssignmentObject.userName)] from HelloID Self service Product [$($obsoleteProductAssignmentObject.productName)]"
+                }
+
+                Write-Verbose "DryRun: Would revoke productassignment for HelloID user [$($obsoleteProductAssignmentObject.userName)] from HelloID Self service Product [$($obsoleteProductAssignmentObject.productName)]"
             }
         }
         catch {
-            $ex = $PSItem
-            $errorMessage = Get-ErrorMessage -ErrorObject $ex
-            
-            Write-Verbose "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($($errorMessage.VerboseErrorMessage))"
-            
-            $productAssigmentRevokesError++
-            if ($verboseLogging -eq $true) {
-                Write-Verbose "Error revoking productassignment for HelloID user [$($obsoleteProductAssignmentObject.username) ($($obsoleteProductAssignmentObject.userGuid))] to HelloID Self service Product [$($obsoleteProductAssignmentObject.productName) ($($obsoleteProductAssignmentObject.productGuid))]. Error Message: $($errorMessage.AuditErrorMessage)"
-            }
+            $productAssignmentRevokesError++
+            $errorMessages = Resolve-ErrorMessage -ErrorObject $PSItem -ActionMessage $actionMessage
+            Write-Verbose $errorMessages.WarningMessage
+            Write-StatusMessage -Event Error -Message $errorMessages.ErrorMessage
         }
     }
-    if ($dryRun -eq $false) {
-        if ($productAssigmentRevokesSuccess -ge 1 -or $productAssigmentRevokesError -ge 1) {
-            Hid-Write-Status -Event Information -Message "Revoked productassignments to HelloID Self service Products. Success: $($productAssigmentRevokesSuccess). Error: $($productAssigmentRevokesError)"
-            Hid-Write-Summary -Event Information -Message "Revoked productassignments to HelloID Self service Products. Success: $($productAssigmentRevokesSuccess). Error: $($productAssigmentRevokesError)"
-        }
-    }
-    else {
-        Hid-Write-Status -Event Warning -Message "DryRun: Would revoke [$(($obsoleteProductassignmentObjects | Measure-Object).Count)] productassignments for [$(($obsoleteProductassignmentObjects | Sort-Object -Property productGuid -Unique | Measure-Object).Count)] HelloID Self service Products"
-        Hid-Write-Status -Event Warning -Message "DryRun: Would revoke [$(($obsoleteProductassignmentObjects | Measure-Object).Count)] productassignments for [$(($obsoleteProductassignmentObjects | Sort-Object -Property productGuid -Unique | Measure-Object).Count)] HelloID Self service Products"
-    }
+    #endregion Process productassignments
 
-    if ($dryRun -eq $false) {
-        Hid-Write-Status -Event Success -Message "Successfully synchronized [$(($adGroupsWithMembers.Users | Measure-Object).Count)] Active Directory groupmemberships to [$totalProductAssignments] HelloID Self service Productassignments for [$(($helloIDSelfServiceProductsInScope | Measure-Object).Count)] HelloID Self service Products"
-        Hid-Write-Summary -Event Success -Message "Successfully synchronized [$(($adGroupsWithMembers.Users | Measure-Object).Count)] Active Directory groupmemberships to [$totalProductAssignments] HelloID Self service Productassignments for [$(($helloIDSelfServiceProductsInScope | Measure-Object).Count)] HelloID Self service Products"
+    #region Log result
+    $actionMessage = "logging the result"
+
+    $totalProductAssignments = $existingProductAssignmentCount + $newProductAssignmentObjects.Count
+    if ($dryRun -eq $true) {
+        $resultMessage = "DryRun: Would synchronize AD groupmemberships to [$totalProductAssignments] HelloID Self service Productassignments for [$productsCalculatedCount] HelloID Self service Products. Would grant [$($newProductAssignmentObjects.Count)] and revoke [$($obsoleteProductAssignmentObjects.Count)] productassignments. Skipped [$($productsSkipped.Count)] products"
+        Write-StatusMessage -Event Warning -Message $resultMessage
+        Write-SummaryMessage -Event "Warning" -Message $resultMessage
     }
     else {
-        Hid-Write-Status -Event Success -Message "DryRun: Would synchronize [$(($adGroupsWithMembers.Users | Measure-Object).Count)] Active Directory groupmemberships to [$totalProductAssignments] HelloID Self service Productassignments for [$(($helloIDSelfServiceProductsInScope | Measure-Object).Count)] HelloID Self service Products"
-        Hid-Write-Summary -Event Success -Message "DryRun: Would synchronize [$(($adGroupsWithMembers.Users | Measure-Object).Count)] Active Directory groupmemberships to [$totalProductAssignments] HelloID Self service Productassignments for [$(($helloIDSelfServiceProductsInScope | Measure-Object).Count)] HelloID Self service Products"
+        $resultMessage = "Synchronized AD groupmemberships to HelloID Self service Productassignments for [$productsCalculatedCount] HelloID Self service Products. Granted: success [$productAssignmentGrantsSuccess], error [$productAssignmentGrantsError]. Revoked: success [$productAssignmentRevokesSuccess], error [$productAssignmentRevokesError]. Already existing: [$existingProductAssignmentCount]. Skipped [$($productsSkipped.Count)] products"
+        if ($productAssignmentGrantsError -ge 1 -or $productAssignmentRevokesError -ge 1) {
+            Write-StatusMessage -Event Error -Message $resultMessage
+            Write-SummaryMessage -Event "Failed" -Message $resultMessage
+        }
+        elseif ($productsSkipped.Count -ge 1) {
+            Write-StatusMessage -Event Warning -Message $resultMessage
+            Write-SummaryMessage -Event "Warning" -Message $resultMessage
+        }
+        else {
+            Write-StatusMessage -Event Success -Message $resultMessage
+            Write-SummaryMessage -Event "Success" -Message $resultMessage
+        }
     }
+    #endregion Log result
 }
 catch {
-    Hid-Write-Status -Event Error -Message "Error synchronization of [$(($adGroupsWithMembers.Users | Measure-Object).Count)] Active Directory groupmemberships to [$totalProductAssignments] HelloID Self service Productassignments for [$(($helloIDSelfServiceProductsInScope | Measure-Object).Count)] HelloID Self service Products"
-    Hid-Write-Status -Event Error -Message "Error at Line [$($_.InvocationInfo.ScriptLineNumber)]: $($_.InvocationInfo.Line)."
-    Hid-Write-Status -Event Error -Message "Exception message: $($_.Exception.Message)"
-    Hid-Write-Status -Event Error -Message "Exception details: $($_.errordetails)"
-    Hid-Write-Summary -Event Failed -Message "Error synchronization of [$(($adGroupsWithMembers.Users | Measure-Object).Count)] Active Directory groupmemberships to [$totalProductAssignments] HelloID Self service Productassignments for [$(($helloIDSelfServiceProductsInScope | Measure-Object).Count)] HelloID Self service Products"
+    $errorMessages = Resolve-ErrorMessage -ErrorObject $PSItem -ActionMessage $actionMessage
+
+    Write-StatusMessage -Event "Error" -Message $errorMessages.WarningMessage
+    Write-SummaryMessage -Event "Failed" -Message $errorMessages.ErrorMessage
+    exit
 }
-#endregion
+#endregion script
